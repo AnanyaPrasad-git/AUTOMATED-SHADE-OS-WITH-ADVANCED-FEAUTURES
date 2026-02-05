@@ -1,0 +1,248 @@
+/*
+ * Automated Smart Shading System using Sensors and Weather API (ESP32/ESP8266 Example)
+ * Hardware: DHT (e.g., DHT22), Rain sensor, LDR, Motor driver (e.g., L298N), ESP32 or ESP8266
+ * Libraries needed (must be installed via Arduino IDE Library Manager):
+ *    - DHT.h
+ *    - WiFi.h
+ *    - HTTPClient.h
+ *    - ArduinoJson.h
+ * Note: For demonstration purposes, some values and thresholds are hardcoded.
+ */
+
+// ----- Includes (assume installed in the Arduino IDE) -----
+#include <DHT.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+
+// ----- Constants, Config, Pins -----
+#define DHTPIN          4            // GPIO pin for DHT sensor
+#define DHTTYPE         DHT22        // DHT 22 (AM2302)
+#define RAIN_SENSOR_PIN 34           // Analog pin for rain sensor
+#define LDR_PIN         35           // Analog pin for LDR (light sensor)
+#define MOTOR_IN1       16
+#define MOTOR_IN2       17
+#define BUTTON_OVERRIDE_PIN  18      // Pin for physical override
+
+const char* WIFI_SSID = "YOUR_WIFI_SSID";
+const char* WIFI_PASS = "YOUR_WIFI_PASSWORD";
+
+const String WEATHER_API_KEY = "YOUR_OPENWEATHERMAP_API_KEY";
+const String CITY = "YOUR_CITY";
+const String COUNTRY_CODE = "YOUR_COUNTRY_CODE"; // Two-letter country code
+String weatherURL = "https://api.openweathermap.org/data/2.5/weather?q=" + CITY + "," + COUNTRY_CODE + "&appid=" + WEATHER_API_KEY + "&units=metric";
+
+// Thresholds
+const float TEMPERATURE_THRESHOLD = 28.0;  // Degrees Celsius
+const int LDR_THRESHOLD = 2000;            // Tune for your sensor & voltage divider
+const float WIND_SPEED_THRESHOLD = 9.0;    // m/s
+const int RAIN_DETECTED_LEVEL = 2000;      // Adjust by experimentation
+
+// ----- Globals -----
+DHT dht(DHTPIN, DHTTYPE);
+bool shadeExtended = false;
+unsigned long lastWeatherFetch = 0;
+unsigned long weatherInterval = 10 * 60 * 1000; // 10 minutes
+
+// ----- Function Declarations -----
+void connectWiFi();
+void fetchWeather(float &temperature, float &windSpeed, String &weatherDesc, int &clouds);
+void extendShade();
+void retractShade();
+void displayStatus(String statusMsg);
+bool isManualOverride();
+void loopSensors(float &temp, float &humidity, int &ldrValue, int &rainLevel);
+
+// ----- Setup -----
+void setup() {
+  Serial.begin(115200);
+  pinMode(MOTOR_IN1, OUTPUT);
+  pinMode(MOTOR_IN2, OUTPUT);
+  pinMode(BUTTON_OVERRIDE_PIN, INPUT_PULLUP);
+
+  dht.begin();
+
+  connectWiFi();
+
+  // Initial state: retract shade for safety
+  retractShade();
+  displayStatus("System Initialized");
+}
+
+// ----- Main Loop -----
+void loop() {
+  static float apiTemperature = 0, windSpeed = 0;
+  static String weatherDesc = "";
+  static int clouds = 0;
+
+  float temp = 0, humidity = 0;
+  int ldrValue = 0, rainLevel = 0;
+
+  // Fetch weather data every 10 minutes
+  if (millis() - lastWeatherFetch > weatherInterval) {
+    fetchWeather(apiTemperature, windSpeed, weatherDesc, clouds);
+    lastWeatherFetch = millis();
+  }
+
+  // Read sensors every loop
+  loopSensors(temp, humidity, ldrValue, rainLevel);
+
+  // Manual override logic
+  if (isManualOverride()) {
+    // Toggle shade on button press (simple implementation)
+    if (shadeExtended) {
+      retractShade();
+      displayStatus("Manual Override: Shading Retracted");
+    } else {
+      extendShade();
+      displayStatus("Manual Override: Shading Extended");
+    }
+    delay(1000); // Debounce
+    return;
+  }
+
+  // Decision-making
+  bool unsafe = false;
+  String reason;
+
+  if (rainLevel < RAIN_DETECTED_LEVEL || weatherDesc.indexOf("rain") >= 0) {
+    unsafe = true;
+    reason = "Rain Detected";
+  }
+  if (windSpeed > WIND_SPEED_THRESHOLD) {
+    unsafe = true;
+    reason = "High Wind";
+  }
+
+  bool shouldExtend = false;
+
+  // Only extend if safe
+  if (!unsafe) {
+    if ((clouds < 50 && ldrValue < LDR_THRESHOLD) || temp > TEMPERATURE_THRESHOLD || apiTemperature > TEMPERATURE_THRESHOLD) {
+      shouldExtend = true;
+    }
+    // Optionally: add night detection using RTC/time API and/or low light levels
+  }
+
+  // Control logic
+  if (unsafe) {
+    if (shadeExtended) {
+      retractShade();
+      displayStatus("Retracted: " + reason);
+    }
+  } else {
+    if (shouldExtend && !shadeExtended) {
+      extendShade();
+      displayStatus("Extended: Temperature or Sunlight");
+    }
+    if (!shouldExtend && shadeExtended) {
+      retractShade();
+      displayStatus("Retracted: No Need for Shading");
+    }
+  }
+
+  // Print status for demo
+  Serial.printf("SensorT: %.2fC, H: %.1f%%, LDR: %d, Rain: %d, API_T: %.1fC, Wind: %.1f, Clouds: %d, Cond: %s, Shade: %s\n",
+    temp, humidity, ldrValue, rainLevel,
+    apiTemperature, windSpeed, clouds, weatherDesc.c_str(), shadeExtended ? "EXTENDED" : "RETRACTED"
+  );
+
+  delay(3000); // Main loop delay
+}
+
+// ----- WiFi Connection -----
+void connectWiFi() {
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long startAttempt = millis();
+  Serial.print("Connecting to Wi-Fi ");
+  while (WiFi.status() != WL_CONNECTED && millis() - startAttempt < 15000) {
+    Serial.print(".");
+    delay(500);
+  }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("Wi-Fi Connected: " + WiFi.localIP().toString());
+  } else {
+    Serial.println("Wi-Fi Connection Failed");
+  }
+}
+
+// ----- Weather Fetching -----
+void fetchWeather(float &temperature, float &windSpeed, String &weatherDesc, int &clouds) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Not connected to WiFi. Skipping weather fetch.");
+    return;
+  }
+  HTTPClient http;
+  http.begin(weatherURL);
+
+  int httpResponseCode = http.GET();
+
+  if (httpResponseCode == 200) {
+    String payload = http.getString();
+    // Buffer for ArduinoJson, adjust size if the JSON is larger
+    DynamicJsonDocument doc(2048);
+    DeserializationError error = deserializeJson(doc, payload);
+    if (!error) {
+      temperature = doc["main"]["temp"] | 0;
+      windSpeed = doc["wind"]["speed"] | 0;
+      weatherDesc = doc["weather"][0]["description"] | "";
+      clouds = doc["clouds"]["all"] | 0;
+      Serial.println("Weather Updated from API.");
+    } else {
+      Serial.print("JSON Parse Error: ");
+      Serial.println(error.f_str());
+    }
+  } else {
+    Serial.printf("HTTP Error: %d\n", httpResponseCode);
+  }
+  http.end();
+}
+
+// ----- Sensor Reading -----
+void loopSensors(float &temp, float &humidity, int &ldrValue, int &rainLevel) {
+  temp = dht.readTemperature();
+  humidity = dht.readHumidity();
+
+  ldrValue = analogRead(LDR_PIN);
+  rainLevel = analogRead(RAIN_SENSOR_PIN);
+}
+
+// ----- Manual Override -----
+bool isManualOverride() {
+  // LOW on button press (using INPUT_PULLUP)
+  static bool lastState = HIGH;
+  bool state = digitalRead(BUTTON_OVERRIDE_PIN);
+  if (lastState == HIGH && state == LOW) {
+    lastState = state;
+    return true;
+  }
+  lastState = state;
+  return false;
+}
+
+// ----- Shade Motor Control -----
+void extendShade() {
+  digitalWrite(MOTOR_IN1, HIGH);
+  digitalWrite(MOTOR_IN2, LOW);
+  delay(1500);  // run motor long enough to fully extend (tune as needed)
+  digitalWrite(MOTOR_IN1, LOW);
+  digitalWrite(MOTOR_IN2, LOW);
+  shadeExtended = true;
+}
+
+void retractShade() {
+  digitalWrite(MOTOR_IN1, LOW);
+  digitalWrite(MOTOR_IN2, HIGH);
+  delay(1500);  // run motor long enough to fully retract (tune as needed)
+  digitalWrite(MOTOR_IN1, LOW);
+  digitalWrite(MOTOR_IN2, LOW);
+  shadeExtended = false;
+}
+
+// ----- Feedback -----
+void displayStatus(String statusMsg) {
+  Serial.println(String("[Status] ") + statusMsg);
+  // Optional: update LCD or send status to app
+}
+
